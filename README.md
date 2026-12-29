@@ -23,7 +23,7 @@ The camera API and service workers require a secure context. Use HTTPS when host
 python -m http.server 8000
 ```
 
-Then open `http://localhost:8000/` on the computer. For phones, deploy this folder to any static HTTPS host (for example GitHub Pages, Netlify, or Cloudflare Pages). Open it once while online and allow the service worker to finish installing; reload the app once before switching to airplane mode. This caches the application and its two QR libraries for later offline use.
+Then open `http://localhost:8000/` on the computer. For phones, deploy this folder to any static HTTPS host (for example GitHub Pages, Netlify, or Cloudflare Pages). Install the PWA while online and wait for the service worker installation to complete. The app shell and QR libraries are stored on the device so the installed app can launch and operate offline. No network is used to transfer file contents.
 
 No build step or backend is required.
 
@@ -47,7 +47,7 @@ The sender also has **Export 1 loop** where the browser supports `MediaRecorder`
 
 ## Current prototype limitations
 
-- The app must be opened online once before offline use so the external QR generator and scanner libraries can be cached. File contents never go to the CDN; only the static JavaScript libraries are fetched.
+- The app must be installed while online once so the browser can download the PWA shell and its QR libraries to local storage. After that, sending and receiving work offline. File contents never go to the CDN; only static JavaScript libraries are fetched during installation/update.
 - The sender and receiver must remain open while transferring. The receiver needs to see the repeated header at the start of a loop before accepting data frames.
 - Video export depends on browser `MediaRecorder` and `canvas.captureStream()` support. Live on-screen transfer works without video export.
 - Browser memory is used to process the whole file. Very large files may exceed memory limits on some phones; there is intentionally no artificial application-level file-size limit.

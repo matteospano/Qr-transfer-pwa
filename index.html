@@ -12,8 +12,8 @@
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" href="icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="styles.css">
-  <script defer src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js"></script>
-  <script defer src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
+  <script async src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js" crossorigin="anonymous"></script>
+  <script async src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js" crossorigin="anonymous"></script>
   <script defer src="app.js"></script>
 </head>
 <body>
@@ -23,7 +23,7 @@
         <span class="brand-mark">QR</span>
         <span>QR Transfer</span>
       </a>
-      <span class="offline-pill"><span class="status-dot"></span> No network needed</span>
+      <div class="topbar-actions"><button id="install-app" class="install-button hidden" type="button">Install app</button><span class="offline-pill"><span class="status-dot"></span> No network needed</span></div>
     </header>
 
     <main>
@@ -48,11 +48,11 @@
           </button>
         </div>
         <div class="feature-row">
-          <div><strong>Offline</strong><span>After the first load</span></div>
+          <div><strong>Install once</strong><span>Then works without internet</span></div>
           <div><strong>Private</strong><span>Optional password encryption</span></div>
           <div><strong>Resilient</strong><span>Recover from missing frames</span></div>
         </div>
-        <p class="fine-print">For camera access, open this app over HTTPS (or localhost). The app itself does not upload your files.</p>
+        <p id="install-help" class="fine-print">Install QR Transfer on your device once. After installation, sending and receiving files works without an internet connection. Camera access requires HTTPS.</p>
       </section>
 
       <section id="view-send" class="view">
@@ -142,8 +142,5 @@
     </main>
     <footer>QR Transfer <span>·</span> Local-first, browser-based file sharing</footer>
   </div>
-  <script>
-    // The external libraries are cached by the service worker after the first online visit.
-  </script>
 </body>
 </html>
