@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#111827">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <link rel="apple-touch-icon" href="icon-192.png">
+  <meta name="description" content="Offline optical file transfer using animated QR codes.">
+  <title>QR Transfer — Offline file sharing</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="styles.css">
+  <script defer src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <a class="brand" href="#home" aria-label="QR Transfer home" data-nav="home">
+        <span class="brand-mark">QR</span>
+        <span>QR Transfer</span>
+      </a>
+      <span class="offline-pill"><span class="status-dot"></span> No network needed</span>
+    </header>
+
+    <main>
+      <section id="view-home" class="view active">
+        <div class="hero">
+          <div class="eyebrow">OPTICAL FILE TRANSFER</div>
+          <h1>Move files.<br><span>Not accounts.</span></h1>
+          <p class="hero-copy">Send a file from one screen to another. No Bluetooth pairing, cables, Wi-Fi or cloud storage.</p>
+        </div>
+        <div class="action-grid">
+          <button class="action-card" id="go-send" type="button">
+            <span class="action-icon">↑</span>
+            <span class="action-title">Send a file</span>
+            <span class="action-subtitle">Turn a file into a looping QR stream</span>
+            <span class="card-arrow">→</span>
+          </button>
+          <button class="action-card" id="go-receive" type="button">
+            <span class="action-icon">⌗</span>
+            <span class="action-title">Receive a file</span>
+            <span class="action-subtitle">Scan a screen or a saved video</span>
+            <span class="card-arrow">→</span>
+          </button>
+        </div>
+        <div class="feature-row">
+          <div><strong>Offline</strong><span>After the first load</span></div>
+          <div><strong>Private</strong><span>Optional password encryption</span></div>
+          <div><strong>Resilient</strong><span>Recover from missing frames</span></div>
+        </div>
+        <p class="fine-print">For camera access, open this app over HTTPS (or localhost). The app itself does not upload your files.</p>
+      </section>
+
+      <section id="view-send" class="view">
+        <button class="back-link" type="button" data-nav="home">← Home</button>
+        <div class="section-heading">
+          <div class="eyebrow">SENDER</div>
+          <h2>Prepare a transfer</h2>
+          <p>Choose any file and optionally protect it with a shared password.</p>
+        </div>
+        <div class="panel">
+          <label class="field-label" for="file-input">File to send</label>
+          <label class="file-drop" for="file-input" id="file-drop">
+            <input id="file-input" type="file">
+            <span class="file-plus">＋</span>
+            <strong id="file-name">Choose a file</strong>
+            <span id="file-detail">Tap here or drop a file</span>
+          </label>
+          <label class="field-label" for="send-password">Password <span class="optional">(optional)</span></label>
+          <div class="password-wrap">
+            <input id="send-password" type="password" autocomplete="new-password" placeholder="Leave empty for no encryption">
+            <button class="show-password" type="button" data-toggle-password="send-password" aria-label="Show password">Show</button>
+          </div>
+          <p class="field-help">The receiver must enter exactly the same password (case and spaces matter). Leave it empty to send unencrypted. No length limit is imposed; longer, unique passphrases are safer.</p>
+          <div class="notice warning"><strong>Important:</strong> an empty password means anyone who captures the QR stream can recover the file.</div>
+          <button id="prepare-transfer" class="primary-button full" type="button" disabled>Prepare QR stream <span>→</span></button>
+          <div id="prepare-status" class="status-message" role="status" aria-live="polite"></div>
+        </div>
+        <div id="send-stage" class="panel send-stage hidden">
+          <div class="stage-topline"><span class="live-dot"></span><span id="send-stage-label">Ready to transmit</span><span class="stage-count" id="send-frame-count"></span></div>
+          <div class="qr-stage">
+            <canvas id="send-qr" width="1000" height="1000" aria-label="Animated QR code"></canvas>
+          </div>
+          <div class="send-progress"><div id="send-progress-bar"></div></div>
+          <div class="send-meta"><span id="send-frame-label">Frame 1</span><span id="send-loop-label">Loop 1</span></div>
+          <div class="button-row">
+            <button id="pause-send" class="secondary-button" type="button">Pause</button>
+            <button id="export-video" class="secondary-button" type="button">Export 1 loop</button>
+          </div>
+          <p class="field-help">Keep this screen bright and steady. The stream loops continuously; the receiver can join at any time and collect frames over multiple passes.</p>
+        </div>
+      </section>
+
+      <section id="view-receive" class="view">
+        <button class="back-link" type="button" data-nav="home">← Home</button>
+        <div class="section-heading">
+          <div class="eyebrow">RECEIVER</div>
+          <h2>Receive a transfer</h2>
+          <p>Enter the password, then scan the sender's screen or select a saved QR video.</p>
+        </div>
+        <div class="panel">
+          <label class="field-label" for="receive-password">Password <span class="optional">(leave empty if none was set)</span></label>
+          <div class="password-wrap">
+            <input id="receive-password" type="password" autocomplete="off" placeholder="Enter the sender's password">
+            <button class="show-password" type="button" data-toggle-password="receive-password" aria-label="Show password">Show</button>
+          </div>
+          <div class="receive-source-grid">
+            <button id="start-camera" class="primary-button" type="button">Use camera</button>
+            <label class="secondary-button upload-video-button" for="video-input">Select a video</label>
+            <input id="video-input" type="file" accept="video/*,image/gif">
+          </div>
+          <p class="field-help">Camera access requires HTTPS or localhost. You can also scan a previously exported WebM / MP4 video or animated GIF. Leave the password empty for an unencrypted transfer.</p>
+          <div id="receive-status" class="status-message" role="status" aria-live="polite">Waiting for a QR stream.</div>
+        </div>
+        <div id="scanner-panel" class="panel hidden">
+          <div class="scanner-head"><strong id="scanner-title">Scanning</strong><button id="stop-scanner" class="text-button" type="button">Stop</button></div>
+          <div class="scanner-frame">
+            <video id="camera-video" playsinline muted></video>
+            <img id="gif-source" alt="Selected animated QR GIF" class="hidden">
+            <canvas id="scan-canvas" class="hidden"></canvas>
+            <div class="scan-corners"><i></i><i></i><i></i><i></i></div>
+          </div>
+          <div id="receive-file-progress" class="progress-block hidden">
+            <div class="progress-label"><strong id="receive-progress-title">Receiving data</strong><span id="receive-progress-value">0%</span></div>
+            <div class="send-progress"><div id="receive-progress-bar"></div></div>
+            <p id="receive-progress-detail" class="field-help">Waiting for header…</p>
+          </div>
+        </div>
+        <div id="complete-panel" class="panel hidden">
+          <div class="success-mark">✓</div>
+          <h3>File recovered</h3>
+          <p id="complete-detail" class="field-help"></p>
+          <button id="download-file" class="primary-button full" type="button">Download file</button>
+          <button id="retry-decrypt" class="secondary-button full hidden" type="button">Try password again</button>
+          <button id="receive-another" class="text-button full" type="button">Receive another file</button>
+        </div>
+      </section>
+    </main>
+    <footer>QR Transfer <span>·</span> Local-first, browser-based file sharing</footer>
+  </div>
+  <script>
+    // The external libraries are cached by the service worker after the first online visit.
+  </script>
+</body>
+</html>
