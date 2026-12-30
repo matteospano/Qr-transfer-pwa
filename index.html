@@ -3,56 +3,59 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#111827">
+  <meta name="theme-color" content="#0b1020">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="description" content="Private, offline file transfer between screens using two full-screen QR streams.">
   <link rel="apple-touch-icon" href="icon-192.png">
-  <meta name="description" content="Offline optical file transfer using animated QR codes.">
-  <title>QR Transfer — Offline file sharing</title>
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" href="icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="styles.css">
-  <script async src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js" crossorigin="anonymous"></script>
-  <script async src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js" crossorigin="anonymous"></script>
+  <title>QR Transfer</title>
+  <!-- Keep these scripts deferred and ordered. The Service Worker caches both libraries for offline use. -->
+  <script defer src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js" crossorigin="anonymous"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js" crossorigin="anonymous"></script>
   <script defer src="app.js"></script>
 </head>
 <body>
-  <div class="app-shell">
+  <div class="app-shell" id="app-shell">
     <header class="topbar">
       <a class="brand" href="#home" aria-label="QR Transfer home" data-nav="home">
-        <span class="brand-mark">QR</span>
-        <span>QR Transfer</span>
+        <span class="brand-mark">QR</span><span>QR Transfer</span>
       </a>
-      <div class="topbar-actions"><button id="install-app" class="install-button hidden" type="button">Install app</button><span class="offline-pill"><span class="status-dot"></span> No network needed</span></div>
+      <div class="topbar-actions">
+        <button id="install-app" class="install-button hidden" type="button">Install app</button>
+        <span class="offline-pill"><span class="status-dot"></span> No network needed</span>
+      </div>
     </header>
 
     <main>
       <section id="view-home" class="view active">
         <div class="hero">
-          <div class="eyebrow">OPTICAL FILE TRANSFER</div>
+          <div class="eyebrow">DUAL-STREAM OPTICAL TRANSFER</div>
           <h1>Move files.<br><span>Not accounts.</span></h1>
-          <p class="hero-copy">Send a file from one screen to another. No Bluetooth pairing, cables, Wi-Fi or cloud storage.</p>
+          <p class="hero-copy">Transfer directly between screens. No pairing, cables, Wi-Fi, cloud storage or internet connection.</p>
         </div>
         <div class="action-grid">
           <button class="action-card" id="go-send" type="button">
             <span class="action-icon">↑</span>
             <span class="action-title">Send a file</span>
-            <span class="action-subtitle">Turn a file into a looping QR stream</span>
+            <span class="action-subtitle">Two synchronized QR streams, full screen</span>
             <span class="card-arrow">→</span>
           </button>
           <button class="action-card" id="go-receive" type="button">
             <span class="action-icon">⌗</span>
             <span class="action-title">Receive a file</span>
-            <span class="action-subtitle">Scan a screen or a saved video</span>
+            <span class="action-subtitle">Scan both QR streams with your camera</span>
             <span class="card-arrow">→</span>
           </button>
         </div>
         <div class="feature-row">
-          <div><strong>Install once</strong><span>Then works without internet</span></div>
+          <div><strong>Offline</strong><span>After installation</span></div>
           <div><strong>Private</strong><span>Optional password encryption</span></div>
-          <div><strong>Resilient</strong><span>Recover from missing frames</span></div>
+          <div><strong>Resilient</strong><span>Global fountain recovery</span></div>
         </div>
-        <p id="install-help" class="fine-print">Install QR Transfer on your device once. After installation, sending and receiving files works without an internet connection. Camera access requires HTTPS.</p>
+        <p id="install-help" class="fine-print">Install QR Transfer once. Its app code and QR engines are stored on this device, so transfers work offline.</p>
       </section>
 
       <section id="view-send" class="view">
@@ -60,7 +63,7 @@
         <div class="section-heading">
           <div class="eyebrow">SENDER</div>
           <h2>Prepare a transfer</h2>
-          <p>Choose any file and optionally protect it with a shared password.</p>
+          <p>Choose a file, then optionally reduce image size or add a password.</p>
         </div>
         <div class="panel">
           <label class="field-label" for="file-input">File to send</label>
@@ -70,28 +73,45 @@
             <strong id="file-name">Choose a file</strong>
             <span id="file-detail">Tap here or drop a file</span>
           </label>
-          <label class="field-label" for="send-password">Password <span class="optional">(optional)</span></label>
-          <div class="password-wrap">
-            <input id="send-password" type="password" autocomplete="new-password" placeholder="Leave empty for no encryption">
-            <button class="show-password" type="button" data-toggle-password="send-password" aria-label="Show password">Show</button>
+
+          <div id="lossy-option" class="optional-step hidden">
+            <div class="step-heading">
+              <div><span class="step-kicker">OPTIONAL STEP 1</span><strong>Reduce image size</strong></div>
+              <label class="switch"><input id="lossy-enabled" type="checkbox"><span class="switch-track"></span></label>
+            </div>
+            <div id="lossy-controls" class="hidden">
+              <div class="range-heading"><label for="lossy-quality">Image quality</label><strong><span id="lossy-quality-value">75</span>%</strong></div>
+              <input id="lossy-quality" class="quality-slider" type="range" min="10" max="100" step="5" value="75">
+              <div class="range-ends"><span>Smaller file</span><span>Higher quality</span></div>
+              <p class="field-help">The image is converted to WebP. The original file is never changed. This option is available for supported static image formats only.</p>
+            </div>
           </div>
-          <p class="field-help">The receiver must enter exactly the same password (case and spaces matter). Leave it empty to send unencrypted. No length limit is imposed; longer, unique passphrases are safer.</p>
-          <div class="notice warning"><strong>Important:</strong> an empty password means anyone who captures the QR stream can recover the file.</div>
-          <button id="prepare-transfer" class="primary-button full" type="button" disabled>Prepare QR stream <span>→</span></button>
+
+          <div class="optional-step">
+            <div class="step-heading">
+              <div><span class="step-kicker">OPTIONAL STEP 2</span><strong>Password encryption</strong></div>
+              <span class="optional">Optional</span>
+            </div>
+            <label class="field-label" for="send-password">Shared password</label>
+            <div class="password-wrap">
+              <input id="send-password" type="password" autocomplete="new-password" placeholder="Leave empty for an unencrypted transfer">
+              <button class="show-password" type="button" data-toggle-password="send-password">Show</button>
+            </div>
+            <p class="field-help">Enter any password or passphrase. No minimum or maximum length is imposed. The receiver must enter exactly the same text.</p>
+          </div>
+
+          <div class="speed-choice">
+            <span class="step-kicker">TRANSFER PROFILE</span>
+            <div class="speed-grid" role="group" aria-label="Transfer speed profile">
+              <label class="speed-option"><input type="radio" name="speed" value="reliable"><span><strong>Reliable</strong><small>4 frames/s</small></span></label>
+              <label class="speed-option selected"><input type="radio" name="speed" value="balanced" checked><span><strong>Balanced</strong><small>6 frames/s</small></span></label>
+              <label class="speed-option"><input type="radio" name="speed" value="fast"><span><strong>Fast</strong><small>8 frames/s</small></span></label>
+            </div>
+          </div>
+
+          <p class="field-help">During transmission, tap the screen to show Pause and Stop controls. The QR stream otherwise fills the display.</p>
+          <button id="prepare-transfer" class="primary-button full" type="button" disabled>Start transfer setup <span>→</span></button>
           <div id="prepare-status" class="status-message" role="status" aria-live="polite"></div>
-        </div>
-        <div id="send-stage" class="panel send-stage hidden">
-          <div class="stage-topline"><span class="live-dot"></span><span id="send-stage-label">Ready to transmit</span><span class="stage-count" id="send-frame-count"></span></div>
-          <div class="qr-stage">
-            <canvas id="send-qr" width="1000" height="1000" aria-label="Animated QR code"></canvas>
-          </div>
-          <div class="send-progress"><div id="send-progress-bar"></div></div>
-          <div class="send-meta"><span id="send-frame-label">Frame 1</span><span id="send-loop-label">Loop 1</span></div>
-          <div class="button-row">
-            <button id="pause-send" class="secondary-button" type="button">Pause</button>
-            <button id="export-video" class="secondary-button" type="button">Export 1 loop</button>
-          </div>
-          <p class="field-help">Keep this screen bright and steady. The stream loops continuously; the receiver can join at any time and collect frames over multiple passes.</p>
         </div>
       </section>
 
@@ -100,47 +120,59 @@
         <div class="section-heading">
           <div class="eyebrow">RECEIVER</div>
           <h2>Receive a transfer</h2>
-          <p>Enter the password, then scan the sender's screen or select a saved QR video.</p>
+          <p>Enter the sender's password, then point your camera at both QR codes.</p>
         </div>
         <div class="panel">
           <label class="field-label" for="receive-password">Password <span class="optional">(leave empty if none was set)</span></label>
           <div class="password-wrap">
-            <input id="receive-password" type="password" autocomplete="off" placeholder="Enter the sender's password">
-            <button class="show-password" type="button" data-toggle-password="receive-password" aria-label="Show password">Show</button>
+            <input id="receive-password" type="password" autocomplete="off" placeholder="Enter the shared password">
+            <button class="show-password" type="button" data-toggle-password="receive-password">Show</button>
           </div>
-          <div class="receive-source-grid">
-            <button id="start-camera" class="primary-button" type="button">Use camera</button>
-            <label class="secondary-button upload-video-button" for="video-input">Select a video</label>
-            <input id="video-input" type="file" accept="video/*,image/gif">
-          </div>
-          <p class="field-help">Camera access requires HTTPS or localhost. You can also scan a previously exported WebM / MP4 video or animated GIF. Leave the password empty for an unencrypted transfer.</p>
-          <div id="receive-status" class="status-message" role="status" aria-live="polite">Waiting for a QR stream.</div>
-        </div>
-        <div id="scanner-panel" class="panel hidden">
-          <div class="scanner-head"><strong id="scanner-title">Scanning</strong><button id="stop-scanner" class="text-button" type="button">Stop</button></div>
-          <div class="scanner-frame">
-            <video id="camera-video" playsinline muted></video>
-            <img id="gif-source" alt="Selected animated QR GIF" class="hidden">
-            <canvas id="scan-canvas" class="hidden"></canvas>
-            <div class="scan-corners"><i></i><i></i><i></i><i></i></div>
-          </div>
-          <div id="receive-file-progress" class="progress-block hidden">
-            <div class="progress-label"><strong id="receive-progress-title">Receiving data</strong><span id="receive-progress-value">0%</span></div>
-            <div class="send-progress"><div id="receive-progress-bar"></div></div>
-            <p id="receive-progress-detail" class="field-help">Waiting for header…</p>
-          </div>
+          <button id="start-camera" class="primary-button full" type="button">Open camera and scan</button>
+          <p class="field-help">Camera access requires HTTPS. Keep the sender's entire screen in view. The receiver checks for new QR packets continuously and ignores duplicates.</p>
+          <div id="receive-status" class="status-message" role="status" aria-live="polite">Waiting for a sender.</div>
         </div>
         <div id="complete-panel" class="panel hidden">
           <div class="success-mark">✓</div>
-          <h3>File recovered</h3>
+          <h3 id="complete-title">File recovered</h3>
           <p id="complete-detail" class="field-help"></p>
-          <button id="download-file" class="primary-button full" type="button">Download file</button>
+          <button id="download-file" class="primary-button full" type="button">Save file</button>
           <button id="retry-decrypt" class="secondary-button full hidden" type="button">Try password again</button>
           <button id="receive-another" class="text-button full" type="button">Receive another file</button>
         </div>
       </section>
     </main>
-    <footer>QR Transfer <span>·</span> Local-first, browser-based file sharing</footer>
+    <footer>QR Transfer <span>·</span> Dual-stream v0.3 <span>·</span> Local-first optical file sharing</footer>
   </div>
+
+  <section id="sender-screen" class="full-screen-stage sender-screen hidden" aria-label="Full-screen dual QR transmission">
+    <div class="qr-half"><canvas id="sender-qr-top" aria-label="Upper QR stream"></canvas></div>
+    <div class="qr-half"><canvas id="sender-qr-bottom" aria-label="Lower QR stream"></canvas></div>
+    <div id="sender-controls" class="screen-controls hidden">
+      <div class="screen-controls-card">
+        <div class="screen-controls-heading"><strong id="sender-file-label">Transmitting</strong><button id="sender-stop" class="screen-stop" type="button">Stop</button></div>
+        <div class="screen-status-row"><span id="sender-frame-label">Frame 1</span><span id="sender-loop-label">Loop 1</span></div>
+        <div class="mini-progress"><span id="sender-progress-bar"></span></div>
+        <div class="screen-control-actions"><button id="sender-pause" type="button">Pause</button><span id="sender-hint">Tap anywhere to hide controls</span></div>
+      </div>
+    </div>
+    <div id="sender-tap-hint" class="tap-hint hidden">Tap screen for controls</div>
+  </section>
+
+  <section id="receiver-screen" class="full-screen-stage receiver-screen hidden" aria-label="Camera receiver">
+    <video id="camera-video" playsinline muted></video>
+    <div class="camera-guide">
+      <div class="guide-half"><span>UPPER QR</span></div>
+      <div class="guide-half"><span>LOWER QR</span></div>
+    </div>
+    <div class="receiver-hud">
+      <div class="receiver-hud-top"><strong id="receiver-title">Looking for QR Transfer</strong><button id="stop-scanner" type="button">Close</button></div>
+      <div class="receiver-progress-row"><span id="receive-progress-title">Align both QR codes inside the guides</span><strong id="receive-progress-value">Waiting</strong></div>
+      <div class="mini-progress"><span id="receive-progress-bar"></span></div>
+      <p id="receive-progress-detail">The receiver samples the camera continuously and keeps only new packets.</p>
+    </div>
+  </section>
+
+  <canvas id="scan-canvas" class="hidden"></canvas>
 </body>
 </html>

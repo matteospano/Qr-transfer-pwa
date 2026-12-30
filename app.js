@@ -1,62 +1,81 @@
-/* QR Transfer — browser-only optical file transfer.
- * Protocol v1: gzip when beneficial -> optional PBKDF2/AES-GCM -> RS(10,8) -> QR frames.
+/* QR Transfer v0.3 — dual-stream optical transfer.
+ * Protocol Q3: fixed-size systematic LT fountain packets, optional gzip, optional
+ * PBKDF2/AES-256-GCM, per-packet CRC32 and final SHA-256 verification.
  */
 (() => {
   'use strict';
 
-  const CHUNK_SIZE = 2050; // Base64 payload + compact frame header remains below QR v40-L byte capacity.
-  const DATA_SYMBOLS = 8;
-  const TOTAL_SYMBOLS = 10;
-  const FRAME_MS = 150; // ~5.9 QR frames/second.
-  const QR_CANVAS_SIZE = 1000;
-  const QUIET_ZONE = 4;
+  const BLOCK_SIZE = 700;
+  const PROTOCOL = 'Q3';
+  const PROTOCOL_VERSION = 3;
+  const QR_ERROR_CORRECTION = 'L';
+  const QR_QUIET_ZONE = 4;
   const PBKDF2_ITERATIONS = 250000;
-  const APP_VERSION = 1;
+  const DEFAULT_SCAN_INTERVAL_MS = 85;
+  const META_EVERY_DATA_PAIRS = 24;
+  const PROFILE = {
+    reliable: { label: 'Reliable', fps: 4, overhead: 1.00 },
+    balanced: { label: 'Balanced', fps: 6, overhead: 0.85 },
+    fast: { label: 'Fast', fps: 8, overhead: 0.65 }
+  };
 
   const $ = (id) => document.getElementById(id);
   const views = ['home', 'send', 'receive'];
   let deferredInstallPrompt = null;
-
   let selectedFile = null;
-  let transferFrames = [];
+  let transferPackets = [];
   let transferMeta = null;
+  let metaQrPayload = null;
   let senderTimer = null;
-  let senderFrameIndex = 0;
+  let senderDataPair = 0;
+  let senderDisplayFrame = 0;
   let senderLoop = 0;
+  let metadataShownForLoop = -1;
   let senderPaused = false;
+  let senderControlsTimer = null;
   let wakeLock = null;
-  let scannerActive = false;
+  let senderModules = null;
+
   let cameraStream = null;
-  let scanSourceType = null;
-  let scanSourceObjectUrl = null;
+  let scannerActive = false;
   let scanRaf = null;
   let lastScanAt = 0;
+  let scanIntervalMs = DEFAULT_SCAN_INTERVAL_MS;
+  let scanBusy = false;
+  let scanCanvasContext = null;
+  let barcodeDetector = null;
+
+  let pendingTransferId = null;
+  let pendingK = null;
+  let pendingPackets = new Map();
   let receiveMeta = null;
-  let receiveGroups = new Map();
+  let receivePackets = new Map();
+  let decodeWorker = null;
+  let decodeInFlight = false;
+  let nextDecodeThreshold = 0;
   let recoveredPayload = null;
   let recoveredBlob = null;
-  let finalizing = false;
   let currentDownloadUrl = null;
+  let finalizing = false;
 
+  // ---------- Navigation and installation ----------
   function showView(name) {
-    views.forEach((view) => $(
-      `view-${view}`
-    ).classList.toggle('active', view === name));
+    views.forEach((view) => $(`view-${view}`).classList.toggle('active', view === name));
     if (name !== 'send') stopSender();
     if (name !== 'receive') stopScanner();
+    $('app-shell').classList.remove('hidden');
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
 
-  document.querySelectorAll('[data-nav]').forEach((button) => {
-    button.addEventListener('click', (event) => {
+  document.querySelectorAll('[data-nav]').forEach((element) => {
+    element.addEventListener('click', (event) => {
       event.preventDefault();
-      showView(button.dataset.nav);
+      showView(element.dataset.nav);
     });
   });
   $('go-send').addEventListener('click', () => showView('send'));
   $('go-receive').addEventListener('click', () => showView('receive'));
 
-  // Install prompt: Chromium-based browsers expose this event when the PWA is installable.
   const installButton = $('install-app');
   const installHelp = $('install-help');
   window.addEventListener('beforeinstallprompt', (event) => {
@@ -74,29 +93,29 @@
     }
     const isIos = /iphone|ipad|ipod/i.test(navigator.userAgent);
     installHelp.textContent = isIos
-      ? 'To install on iPhone or iPad: open this page in Safari, tap Share, then choose “Add to Home Screen”.'
-      : 'To install: open your browser menu and choose “Install app” or “Add to Home screen”. Make sure this site is opened over HTTPS.';
+      ? 'To install on iPhone: open this page in Safari, tap Share, then choose “Add to Home Screen”.'
+      : 'Open the browser menu and choose “Install app” or “Add to Home screen”.';
   });
   window.addEventListener('appinstalled', () => {
     installButton.classList.add('hidden');
-    installHelp.textContent = 'QR Transfer is installed. You can now use it without an internet connection.';
+    installHelp.textContent = 'QR Transfer is installed. Its app files and QR engines are available offline.';
   });
   const isIosBrowser = /iphone|ipad|ipod/i.test(navigator.userAgent) && !('standalone' in navigator && navigator.standalone);
   if (isIosBrowser) installButton.classList.remove('hidden');
   if (window.matchMedia?.('(display-mode: standalone)').matches || navigator.standalone === true) {
     installButton.classList.add('hidden');
-    installHelp.textContent = 'Installed app. Sending and receiving work without an internet connection.';
+    installHelp.textContent = 'Installed app. Transfers work without an internet connection.';
   }
 
   document.querySelectorAll('[data-toggle-password]').forEach((button) => {
     button.addEventListener('click', () => {
       const input = $(button.dataset.togglePassword);
-      const reveal = input.type === 'password';
-      input.type = reveal ? 'text' : 'password';
-      button.textContent = reveal ? 'Hide' : 'Show';
+      input.type = input.type === 'password' ? 'text' : 'password';
+      button.textContent = input.type === 'password' ? 'Show' : 'Hide';
     });
   });
 
+  // ---------- Sender setup ----------
   $('file-input').addEventListener('change', () => {
     selectedFile = $('file-input').files?.[0] || null;
     updateSelectedFile();
@@ -108,36 +127,52 @@
     event.preventDefault();
     drop.classList.remove('dragging');
     const file = event.dataTransfer?.files?.[0];
-    if (file) {
-      selectedFile = file;
-      updateSelectedFile();
-    }
+    if (file) { selectedFile = file; updateSelectedFile(); }
   });
+  $('lossy-enabled').addEventListener('change', () => {
+    $('lossy-controls').classList.toggle('hidden', !$('lossy-enabled').checked);
+  });
+  $('lossy-quality').addEventListener('input', () => {
+    $('lossy-quality-value').textContent = $('lossy-quality').value;
+  });
+  document.querySelectorAll('input[name="speed"]').forEach((input) => {
+    input.addEventListener('change', () => {
+      document.querySelectorAll('.speed-option').forEach((label) => label.classList.toggle('selected', label.querySelector('input').checked));
+    });
+  });
+  $('prepare-transfer').addEventListener('click', prepareTransfer);
+
+  function isLossyImageCandidate(file) {
+    if (!file?.type) return false;
+    return ['image/jpeg', 'image/png', 'image/heic', 'image/heif', 'image/bmp'].includes(file.type.toLowerCase());
+  }
+
+  async function isAnimatedPng(file) {
+    if (file.type?.toLowerCase() !== 'image/png') return false;
+    // APNG declares animation through an acTL chunk near the beginning of the file.
+    const header = new Uint8Array(await file.slice(0, 256 * 1024).arrayBuffer());
+    for (let i = 8; i <= header.length - 4; i += 1) {
+      if (header[i] === 0x61 && header[i + 1] === 0x63 && header[i + 2] === 0x54 && header[i + 3] === 0x4c) return true;
+    }
+    return false;
+  }
 
   function updateSelectedFile() {
     $('file-name').textContent = selectedFile ? selectedFile.name : 'Choose a file';
     $('file-detail').textContent = selectedFile ? `${formatBytes(selectedFile.size)} · ${selectedFile.type || 'Unknown file type'}` : 'Tap here or drop a file';
     $('prepare-transfer').disabled = !selectedFile;
-    $('send-stage').classList.add('hidden');
     $('prepare-status').textContent = '';
+    $('lossy-option').classList.toggle('hidden', !isLossyImageCandidate(selectedFile));
+    $('lossy-enabled').checked = false;
+    $('lossy-controls').classList.add('hidden');
+    $('lossy-quality').value = '75';
+    $('lossy-quality-value').textContent = '75';
   }
 
-  $('prepare-transfer').addEventListener('click', prepareTransfer);
-  $('pause-send').addEventListener('click', toggleSender);
-  $('export-video').addEventListener('click', exportVideo);
-  $('start-camera').addEventListener('click', startCamera);
-  $('stop-scanner').addEventListener('click', () => {
-    stopScanner();
-    $('scanner-panel').classList.add('hidden');
-    setStatus('receive-status', 'Scanning stopped.');
-  });
-  $('video-input').addEventListener('change', startVideoScan);
-  $('download-file').addEventListener('click', downloadRecoveredFile);
-  $('receive-another').addEventListener('click', resetReceiver);
-
-  function setStatus(id, text, type = '') {
+  // ---------- Small utilities ----------
+  function setStatus(id, message, type = '') {
     const node = $(id);
-    node.textContent = text;
+    node.textContent = message;
     node.className = `status-message${type ? ` ${type}` : ''}`;
   }
 
@@ -151,11 +186,12 @@
     return `${number.toFixed(number >= 100 ? 0 : number >= 10 ? 1 : 2)} ${units[unit]}`;
   }
 
+  function yieldToBrowser() { return new Promise((resolve) => setTimeout(resolve, 0)); }
+
   function bytesToBase64Url(bytes) {
     let binary = '';
-    const step = 0x8000;
-    for (let i = 0; i < bytes.length; i += step) {
-      binary += String.fromCharCode(...bytes.subarray(i, Math.min(i + step, bytes.length)));
+    for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+      binary += String.fromCharCode(...bytes.subarray(offset, Math.min(offset + 0x8000, bytes.length)));
     }
     return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
   }
@@ -170,8 +206,7 @@
   }
 
   function randomHex(byteCount) {
-    const bytes = crypto.getRandomValues(new Uint8Array(byteCount));
-    return [...bytes].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+    return [...crypto.getRandomValues(new Uint8Array(byteCount))].map((byte) => byte.toString(16).padStart(2, '0')).join('');
   }
 
   async function sha256Hex(bytes) {
@@ -182,487 +217,600 @@
   async function streamTransform(bytes, format, mode) {
     const StreamClass = mode === 'compress' ? window.CompressionStream : window.DecompressionStream;
     if (!StreamClass) throw new Error(`${format} ${mode} is not supported by this browser.`);
-    const stream = new Blob([bytes]).stream().pipeThrough(new StreamClass(format));
-    return new Uint8Array(await new Response(stream).arrayBuffer());
+    const transformed = new Blob([bytes]).stream().pipeThrough(new StreamClass(format));
+    return new Uint8Array(await new Response(transformed).arrayBuffer());
   }
 
+  function crc32(bytes) {
+    let crc = 0xffffffff;
+    for (let i = 0; i < bytes.length; i += 1) crc = CRC_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+    return (crc ^ 0xffffffff) >>> 0;
+  }
+  const CRC_TABLE = (() => {
+    const table = new Uint32Array(256);
+    for (let i = 0; i < 256; i += 1) {
+      let c = i;
+      for (let bit = 0; bit < 8; bit += 1) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+      table[i] = c >>> 0;
+    }
+    return table;
+  })();
+
   async function deriveAesKey(password, salt, iterations) {
-    const material = await crypto.subtle.importKey(
-      'raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveKey']
-    );
+    const material = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveKey']);
     return crypto.subtle.deriveKey(
-      { name: 'PBKDF2', hash: 'SHA-256', salt, iterations },
-      material,
-      { name: 'AES-GCM', length: 256 },
-      false,
-      ['encrypt', 'decrypt']
+      { name: 'PBKDF2', hash: 'SHA-256', salt, iterations }, material,
+      { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']
     );
   }
 
   function metadataAad(meta) {
-    // Keep this ordered and identical on sender and receiver.
     return new TextEncoder().encode(JSON.stringify({
-      v: meta.v, id: meta.id, name: meta.name, type: meta.type,
-      size: meta.size, payloadSize: meta.payloadSize, compressed: meta.compressed,
-      encrypted: meta.encrypted, salt: meta.salt, iv: meta.iv,
-      iterations: meta.iterations, sha256: meta.sha256,
-      chunkSize: meta.chunkSize, groups: meta.groups, k: meta.k, n: meta.n
+      v: meta.v, id: meta.id, name: meta.name, type: meta.type, size: meta.size,
+      payloadSize: meta.payloadSize, compressed: meta.compressed, lossy: meta.lossy,
+      lossyQuality: meta.lossyQuality, encrypted: meta.encrypted, salt: meta.salt,
+      iv: meta.iv, iterations: meta.iterations, sha256: meta.sha256,
+      blockSize: meta.blockSize, k: meta.k, codedPacketCount: meta.codedPacketCount,
+      packetCount: meta.packetCount, profile: meta.profile, fps: meta.fps
     }));
   }
 
-  // GF(256), primitive polynomial 0x11d.
-  const GF_EXP = new Uint8Array(512);
-  const GF_LOG = new Uint8Array(256);
-  (() => {
-    let value = 1;
-    for (let i = 0; i < 255; i += 1) {
-      GF_EXP[i] = value;
-      GF_LOG[value] = i;
-      value <<= 1;
-      if (value & 0x100) value ^= 0x11d;
-    }
-    for (let i = 255; i < 512; i += 1) GF_EXP[i] = GF_EXP[i - 255];
-  })();
-  function gfMul(a, b) { return (!a || !b) ? 0 : GF_EXP[GF_LOG[a] + GF_LOG[b]]; }
-  function gfInv(a) { if (!a) throw new Error('Singular Reed–Solomon matrix.'); return GF_EXP[255 - GF_LOG[a]]; }
-  function gfPow(a, power) {
-    if (power === 0) return 1;
-    if (a === 0) return 0;
-    return GF_EXP[(GF_LOG[a] * power) % 255];
+  // ---------- Systematic LT fountain encoder ----------
+  function makeRandom(seed) {
+    let state = seed >>> 0;
+    if (!state) state = 0x6d2b79f5;
+    return () => {
+      state ^= state << 13;
+      state ^= state >>> 17;
+      state ^= state << 5;
+      state >>>= 0;
+      return state / 4294967296;
+    };
   }
 
-  function invertMatrix(matrix) {
-    const size = matrix.length;
-    const work = matrix.map((row, index) => [
-      ...row,
-      ...Array.from({ length: size }, (_, col) => col === index ? 1 : 0)
-    ]);
-    for (let col = 0; col < size; col += 1) {
-      let pivot = col;
-      while (pivot < size && work[pivot][col] === 0) pivot += 1;
-      if (pivot === size) throw new Error('Unable to recover this QR group.');
-      if (pivot !== col) [work[pivot], work[col]] = [work[col], work[pivot]];
-      const scale = gfInv(work[col][col]);
-      for (let j = 0; j < size * 2; j += 1) work[col][j] = gfMul(work[col][j], scale);
-      for (let row = 0; row < size; row += 1) {
-        if (row === col) continue;
-        const factor = work[row][col];
-        if (!factor) continue;
-        for (let j = 0; j < size * 2; j += 1) work[row][j] ^= gfMul(factor, work[col][j]);
+  function hashSeed(transferId, packetId) {
+    let hash = 2166136261;
+    for (let i = 0; i < transferId.length; i += 1) {
+      hash ^= transferId.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+    hash ^= packetId;
+    hash = Math.imul(hash, 0x9e3779b1);
+    return hash >>> 0;
+  }
+
+  function makeFountainCdf(k) {
+    if (k <= 3) return [1];
+    const c = 0.03;
+    const delta = 0.1;
+    const r = c * Math.log(k / delta) * Math.sqrt(k);
+    const m = Math.max(1, Math.min(k, Math.floor(k / r)));
+    const weights = new Float64Array(k + 1);
+    weights[1] = 1 / k;
+    for (let degree = 2; degree <= k; degree += 1) weights[degree] = 1 / (degree * (degree - 1));
+    for (let degree = 1; degree < m; degree += 1) weights[degree] += r / (degree * k);
+    weights[m] += (r * Math.log(r / delta)) / k;
+    let total = 0;
+    for (let degree = 1; degree <= k; degree += 1) total += weights[degree];
+    const cdf = new Float64Array(k);
+    let cumulative = 0;
+    for (let degree = 1; degree <= k; degree += 1) {
+      cumulative += weights[degree] / total;
+      cdf[degree - 1] = cumulative;
+    }
+    cdf[k - 1] = 1;
+    return cdf;
+  }
+
+  function fountainSubset(k, packetId, transferId, cdf) {
+    if (packetId < k) return [packetId];
+    const random = makeRandom(hashSeed(transferId, packetId));
+    const value = random();
+    let low = 0;
+    let high = cdf.length - 1;
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      if (value <= cdf[middle]) high = middle;
+      else low = middle + 1;
+    }
+    const degree = Math.min(k, low + 1);
+    const selected = new Set();
+    while (selected.size < degree) selected.add(Math.floor(random() * k));
+    return [...selected];
+  }
+
+  function xorInto(target, source) {
+    for (let i = 0; i < target.length; i += 1) target[i] ^= source[i];
+  }
+
+  function packetText(id, kind, packetId, k, block) {
+    const blockText = bytesToBase64Url(block);
+    const prefix = `${PROTOCOL}|${id}|${kind}|${packetId}|${k.toString(16).padStart(8, '0')}|${blockText}`;
+    return `${prefix}|${crc32(block).toString(16).padStart(8, '0')}`;
+  }
+
+  function makeSourceBlocks(payload) {
+    const k = Math.max(1, Math.ceil(payload.length / BLOCK_SIZE));
+    const blocks = new Array(k);
+    for (let i = 0; i < k; i += 1) {
+      const block = new Uint8Array(BLOCK_SIZE);
+      const start = i * BLOCK_SIZE;
+      if (start < payload.length) block.set(payload.subarray(start, Math.min(start + BLOCK_SIZE, payload.length)));
+      blocks[i] = block;
+    }
+    return blocks;
+  }
+
+
+  // This tiny async wrapper keeps packet generation from freezing the page.
+  async function generatePackets(payload, transferId, k, codedPacketCount) {
+    const blocks = makeSourceBlocks(payload);
+    const cdf = makeFountainCdf(k);
+    const packets = new Array(codedPacketCount);
+    for (let packetId = 0; packetId < codedPacketCount; packetId += 1) {
+      let symbol;
+      if (packetId < k) symbol = blocks[packetId];
+      else {
+        symbol = new Uint8Array(BLOCK_SIZE);
+        for (const sourceIndex of fountainSubset(k, packetId, transferId, cdf)) xorInto(symbol, blocks[sourceIndex]);
+      }
+      packets[packetId] = packetText(transferId, 'D', packetId.toString(16).padStart(8, '0'), k, symbol);
+      if ((packetId & 31) === 31) {
+        $('prepare-status').textContent = `Building dual QR stream… ${Math.round(((packetId + 1) / codedPacketCount) * 100)}%`;
+        await yieldToBrowser();
       }
     }
-    return work.map((row) => row.slice(size));
+    return packets;
   }
 
-  let generatorMatrix = null;
-  function getGeneratorMatrix() {
-    if (generatorMatrix) return generatorMatrix;
-    const vandermonde = Array.from({ length: TOTAL_SYMBOLS }, (_, row) =>
-      Array.from({ length: DATA_SYMBOLS }, (_, col) => gfPow(row + 1, col))
-    );
-    const topInverse = invertMatrix(vandermonde.slice(0, DATA_SYMBOLS));
-    generatorMatrix = vandermonde.map((row) =>
-      Array.from({ length: DATA_SYMBOLS }, (_, col) => {
-        let value = 0;
-        for (let inner = 0; inner < DATA_SYMBOLS; inner += 1) value ^= gfMul(row[inner], topInverse[inner][col]);
-        return value;
-      })
-    );
-    return generatorMatrix;
-  }
-
-  function encodeReedSolomon(dataBlocks) {
-    const matrix = getGeneratorMatrix();
-    const size = dataBlocks[0].length;
-    const result = dataBlocks.map((block) => block);
-    for (let row = DATA_SYMBOLS; row < TOTAL_SYMBOLS; row += 1) {
-      const parity = new Uint8Array(size);
-      for (let col = 0; col < DATA_SYMBOLS; col += 1) {
-        const coefficient = matrix[row][col];
-        if (!coefficient) continue;
-        const block = dataBlocks[col];
-        for (let i = 0; i < size; i += 1) parity[i] ^= gfMul(coefficient, block[i]);
+  // ---------- Optional lossy image step ----------
+  async function imageToWebP(file, quality) {
+    let bitmap;
+    let objectUrl = null;
+    try {
+      if ('createImageBitmap' in window) bitmap = await createImageBitmap(file);
+      else {
+        objectUrl = URL.createObjectURL(file);
+        const image = new Image();
+        image.src = objectUrl;
+        if (image.decode) await image.decode();
+        else await new Promise((resolve, reject) => { image.onload = resolve; image.onerror = reject; });
+        bitmap = image;
       }
-      result.push(parity);
+      const canvas = document.createElement('canvas');
+      canvas.width = bitmap.width;
+      canvas.height = bitmap.height;
+      const context = canvas.getContext('2d', { alpha: true });
+      context.drawImage(bitmap, 0, 0);
+      const blob = await new Promise((resolve, reject) => {
+        canvas.toBlob((result) => result ? resolve(result) : reject(new Error('This browser could not encode the image as WebP.')), 'image/webp', quality / 100);
+      });
+      if (blob.type !== 'image/webp') throw new Error('This browser does not support WebP encoding. Disable lossy image compression or use a supported browser.');
+      return blob;
+    } finally {
+      if (bitmap && 'close' in bitmap) bitmap.close();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
     }
-    return result;
   }
 
-  function decodeReedSolomon(received, chunkSize) {
-    const matrix = getGeneratorMatrix();
-    const chosen = [...received.entries()].slice(0, DATA_SYMBOLS);
-    if (chosen.length < DATA_SYMBOLS) throw new Error('Not enough unique QR frames yet.');
-    const inverse = invertMatrix(chosen.map(([index]) => matrix[index]));
-    const source = Array.from({ length: DATA_SYMBOLS }, () => new Uint8Array(chunkSize));
-    for (let outputIndex = 0; outputIndex < DATA_SYMBOLS; outputIndex += 1) {
-      for (let inputIndex = 0; inputIndex < DATA_SYMBOLS; inputIndex += 1) {
-        const coefficient = inverse[outputIndex][inputIndex];
-        if (!coefficient) continue;
-        const block = chosen[inputIndex][1];
-        for (let byteIndex = 0; byteIndex < chunkSize; byteIndex += 1) {
-          source[outputIndex][byteIndex] ^= gfMul(coefficient, block[byteIndex]);
-        }
-      }
-    }
-    return source;
+  function replaceExtension(name, extension) {
+    const base = name.replace(/\.[^/.]+$/, '') || 'image';
+    return `${base}.${extension}`;
   }
 
+  // ---------- Sender preparation ----------
   async function prepareTransfer() {
-    if (!selectedFile) return;
-    if (!window.qrcode || !window.jsQR) {
-      setStatus('prepare-status', 'The QR engine is still loading or could not be reached. Wait a moment and try again. If this persists, open the app online once so its offline assets can be installed.', 'error');
+    if (!selectedFile || !window.qrcode) {
+      setStatus('prepare-status', 'The QR encoder is not ready. Reopen the installed app and try again.', 'error');
       return;
     }
+
+    // Request fullscreen synchronously from the user's tap where supported.
+    const fullscreenPromise = requestDocumentFullscreen();
     $('prepare-transfer').disabled = true;
-    $('send-stage').classList.add('hidden');
-    setStatus('prepare-status', 'Reading file…');
+    $('prepare-status').textContent = 'Reading file…';
     try {
-      const originalBytes = new Uint8Array(await selectedFile.arrayBuffer());
-      const digest = await sha256Hex(originalBytes);
-      let payload = originalBytes;
+      let workingBlob = selectedFile;
+      let workingName = selectedFile.name || 'transfer.bin';
+      let workingType = selectedFile.type || 'application/octet-stream';
+      let lossyApplied = false;
+      const lossyQuality = Number($('lossy-quality').value);
+
+      if ($('lossy-enabled').checked) {
+        if (!isLossyImageCandidate(selectedFile)) throw new Error('Lossy compression is available only for supported static images.');
+        if (await isAnimatedPng(selectedFile)) throw new Error('Animated PNG files are not supported by lossy image conversion. The original file can still be transferred unchanged.');
+        setStatus('prepare-status', 'Converting image to WebP…');
+        const converted = await imageToWebP(selectedFile, lossyQuality);
+        if (converted.size < selectedFile.size) {
+          workingBlob = converted;
+          workingName = replaceExtension(workingName, 'webp');
+          workingType = 'image/webp';
+          lossyApplied = true;
+        } else {
+          setStatus('prepare-status', 'WebP would not make this image smaller. The original image will be sent unchanged.');
+          await yieldToBrowser();
+        }
+      }
+
+      const plainBytes = new Uint8Array(await workingBlob.arrayBuffer());
+      const digest = await sha256Hex(plainBytes);
+      let payload = plainBytes;
       let compressed = false;
-      setStatus('prepare-status', 'Compressing file where possible…');
+      setStatus('prepare-status', 'Applying lossless compression where useful…');
       try {
-        const compressedBytes = await streamTransform(originalBytes, 'gzip', 'compress');
-        if (compressedBytes.length < originalBytes.length) {
+        const compressedBytes = await streamTransform(plainBytes, 'gzip', 'compress');
+        if (compressedBytes.length < plainBytes.length) {
           payload = compressedBytes;
           compressed = true;
         }
-      } catch (error) {
-        // Older browsers may not implement CompressionStream; transfer uncompressed bytes.
+      } catch {
+        // Unsupported CompressionStream: send the original bytes without lossless compression.
       }
 
-      const password = $('send-password').value; // Intentionally do not trim or impose a length limit.
+      const password = $('send-password').value; // Empty means unencrypted. No UI length limit.
       const encrypted = password.length > 0;
-      let salt = null;
-      let iv = null;
-      let iterations = null;
-      const transferId = randomHex(6);
-      const totalGroups = Math.max(1, Math.ceil((payload.length + (encrypted ? 16 : 0)) / (DATA_SYMBOLS * CHUNK_SIZE)));
+      const transferId = randomHex(8);
       const payloadSize = payload.length + (encrypted ? 16 : 0);
+      const k = Math.max(1, Math.ceil(payloadSize / BLOCK_SIZE));
+      if (k > 100000) throw new Error('This mobile prototype supports up to 100,000 fixed-size source blocks. Try a smaller file.');
+      const selectedProfile = document.querySelector('input[name="speed"]:checked')?.value || 'balanced';
+      const profile = PROFILE[selectedProfile] || PROFILE.balanced;
+      let repairCount = k >= 4 ? Math.max(4, Math.ceil(k * profile.overhead)) : 0;
+      if ((k + repairCount) % 2 !== 0) repairCount += 1;
+      const codedPacketCount = k + repairCount;
+      const packetCount = codedPacketCount;
+      const salt = encrypted ? crypto.getRandomValues(new Uint8Array(16)) : null;
+      const iv = encrypted ? crypto.getRandomValues(new Uint8Array(12)) : null;
 
       const meta = {
-        v: APP_VERSION,
+        v: PROTOCOL_VERSION,
         id: transferId,
-        name: selectedFile.name || 'download.bin',
-        type: selectedFile.type || 'application/octet-stream',
-        size: originalBytes.length,
+        name: workingName,
+        type: workingType,
+        size: plainBytes.length,
         payloadSize,
         compressed,
+        lossy: lossyApplied,
+        lossyQuality: lossyApplied ? lossyQuality : null,
         encrypted,
-        salt: null,
-        iv: null,
-        iterations: null,
+        salt: salt ? bytesToBase64Url(salt) : null,
+        iv: iv ? bytesToBase64Url(iv) : null,
+        iterations: encrypted ? PBKDF2_ITERATIONS : null,
         sha256: digest,
-        chunkSize: CHUNK_SIZE,
-        groups: totalGroups,
-        k: DATA_SYMBOLS,
-        n: TOTAL_SYMBOLS
+        blockSize: BLOCK_SIZE,
+        k,
+        repairCount,
+        codedPacketCount,
+        packetCount,
+        profile: selectedProfile,
+        fps: profile.fps
       };
 
       if (encrypted) {
-        setStatus('prepare-status', 'Deriving encryption key… this may take a moment.');
-        salt = crypto.getRandomValues(new Uint8Array(16));
-        iv = crypto.getRandomValues(new Uint8Array(12));
-        iterations = PBKDF2_ITERATIONS;
-        meta.salt = bytesToBase64Url(salt);
-        meta.iv = bytesToBase64Url(iv);
-        meta.iterations = iterations;
-        const key = await deriveAesKey(password, salt, iterations);
+        setStatus('prepare-status', 'Deriving encryption key and encrypting…');
+        const key = await deriveAesKey(password, salt, PBKDF2_ITERATIONS);
         payload = new Uint8Array(await crypto.subtle.encrypt(
           { name: 'AES-GCM', iv, additionalData: metadataAad(meta), tagLength: 128 }, key, payload
         ));
       }
+      if (payload.length !== payloadSize) throw new Error('Internal payload-size mismatch.');
 
-      setStatus('prepare-status', `Building QR stream · ${totalGroups} recovery groups…`);
-      const frames = [];
-      const header = `H1|${transferId}|${bytesToBase64Url(new TextEncoder().encode(JSON.stringify(meta)))}`;
-      frames.push(header, header);
-      const matrix = getGeneratorMatrix();
-      for (let group = 0; group < totalGroups; group += 1) {
-        const blocks = [];
-        for (let index = 0; index < DATA_SYMBOLS; index += 1) {
-          const start = (group * DATA_SYMBOLS + index) * CHUNK_SIZE;
-          const block = new Uint8Array(CHUNK_SIZE);
-          if (start < payload.length) block.set(payload.subarray(start, Math.min(start + CHUNK_SIZE, payload.length)));
-          blocks.push(block);
-        }
-        const symbols = encodeReedSolomon(blocks);
-        for (let index = 0; index < TOTAL_SYMBOLS; index += 1) {
-          // A changing suffix alters QR modules between loops without changing packet data.
-          const packet = `D1|${transferId}|${group}|${index}|${bytesToBase64Url(symbols[index])}|${randomHex(2)}`;
-          frames.push(packet);
-        }
-        if (group % 12 === 0) await yieldToBrowser();
+      const metaBytes = new TextEncoder().encode(JSON.stringify(meta));
+      if (metaBytes.length > BLOCK_SIZE) throw new Error('Transfer metadata is too large for the fixed QR packet.');
+      const metaBlock = new Uint8Array(BLOCK_SIZE);
+      metaBlock.set(metaBytes);
+      const metaQr = packetText(transferId, 'M', 'ffffffff', k, metaBlock);
+
+      setStatus('prepare-status', `Encoding ${codedPacketCount.toLocaleString()} fixed-size fountain packets…`);
+      const generatedPackets = await generatePackets(payload, transferId, k, codedPacketCount);
+      // Interleave systematic and repair symbols before splitting the sequence
+      // into two halves. Both optical regions then carry a useful mix of data.
+      const packets = [];
+      let sourceIndex = 0;
+      let repairIndex = k;
+      while (sourceIndex < k || repairIndex < codedPacketCount) {
+        if (sourceIndex < k) packets.push(generatedPackets[sourceIndex++]);
+        if (repairIndex < codedPacketCount) packets.push(generatedPackets[repairIndex++]);
       }
-
       transferMeta = meta;
-      transferFrames = frames;
-      senderFrameIndex = 0;
+      metaQrPayload = metaQr;
+      transferPackets = packets;
+      senderDataPair = 0;
+      senderDisplayFrame = 0;
       senderLoop = 0;
+      metadataShownForLoop = -1;
       senderPaused = false;
-      $('send-frame-count').textContent = `${frames.length} frames · ~${Math.ceil(frames.length * FRAME_MS / 1000)} sec per loop · ${encrypted ? 'Encrypted' : 'Unencrypted'}`;
-      $('send-stage-label').textContent = `${selectedFile.name} · ${formatBytes(selectedFile.size)}`;
-      $('pause-send').textContent = 'Pause';
-      $('send-stage').classList.remove('hidden');
-      setStatus('prepare-status', `Ready · ${encrypted ? 'AES-256-GCM encryption enabled' : 'No encryption'} · ${DATA_SYMBOLS} of ${TOTAL_SYMBOLS} frames recover each group.`, 'success');
-      drawCurrentSenderFrame();
-      startSender();
+      senderModules = null;
+      $('sender-pause').textContent = 'Pause';
+      $('sender-file-label').textContent = `${workingName} · ${formatBytes(plainBytes.length)}${lossyApplied ? ` · WebP ${lossyQuality}%` : ''}`;
+      $('sender-screen').classList.remove('hidden');
+      $('app-shell').classList.add('hidden');
+      await fullscreenPromise.catch(() => {});
+      try { await screen.orientation?.lock?.('portrait'); } catch { /* Not supported on every device. */ }
       requestScreenWakeLock();
+      drawSenderPair();
+      startSender();
+      setStatus('prepare-status', `Ready · ${profile.label} · ${profile.fps} frame/s · 2 QR codes per frame · ${encrypted ? 'encrypted' : 'unencrypted'}.`, 'success');
     } catch (error) {
       console.error(error);
-      setStatus('prepare-status', error.message || 'Could not prepare this file.', 'error');
+      setStatus('prepare-status', error.message || 'Could not prepare this transfer.', 'error');
+      await exitDocumentFullscreen();
     } finally {
       $('prepare-transfer').disabled = !selectedFile;
     }
   }
 
-  function yieldToBrowser() { return new Promise((resolve) => setTimeout(resolve, 0)); }
-
-  function makeQrCanvas(payload, canvas, size = QR_CANVAS_SIZE) {
-    const qr = qrcode(0, 'L');
-    qr.addData(payload, 'Byte');
-    qr.make();
-    const count = qr.getModuleCount();
-    const ctx = canvas.getContext('2d', { alpha: false });
-    canvas.width = size;
-    canvas.height = size;
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, size, size);
-    const total = count + QUIET_ZONE * 2;
-    const unit = size / total;
-    ctx.fillStyle = '#000000';
-    for (let row = 0; row < count; row += 1) {
-      for (let col = 0; col < count; col += 1) {
-        if (qr.isDark(row, col)) {
-          const x1 = Math.round((col + QUIET_ZONE) * unit);
-          const y1 = Math.round((row + QUIET_ZONE) * unit);
-          const x2 = Math.round((col + QUIET_ZONE + 1) * unit);
-          const y2 = Math.round((row + QUIET_ZONE + 1) * unit);
-          ctx.fillRect(x1, y1, x2 - x1, y2 - y1);
-        }
-      }
-    }
-    return count;
+  // ---------- QR rendering and dual-stream sender ----------
+  function renderQrSize() {
+    const dpr = Math.min(4, window.devicePixelRatio || 1);
+    const cssSide = Math.min(window.innerWidth, window.innerHeight / 2);
+    return Math.max(900, Math.min(1800, Math.round(cssSide * dpr)));
   }
 
-  function drawCurrentSenderFrame(targetCanvas = $('send-qr')) {
-    if (!transferFrames.length) return;
-    let payload = transferFrames[senderFrameIndex];
-    if (payload.startsWith('D1|')) {
-      const fields = payload.split('|');
-      fields[5] = randomHex(2); // Re-randomize non-payload bits on each loop to vary the QR pattern.
-      payload = fields.join('|');
+  function makeQrCanvas(payload, canvas) {
+    const qr = window.qrcode(0, QR_ERROR_CORRECTION);
+    qr.addData(payload, 'Byte');
+    qr.make();
+    const modules = qr.getModuleCount();
+    if (senderModules === null) senderModules = modules;
+    if (modules !== senderModules) throw new Error('QR packet sizes are not uniform. Please report this file to the developer.');
+
+    const size = renderQrSize();
+    canvas.width = size;
+    canvas.height = size;
+    const context = canvas.getContext('2d', { alpha: false });
+    context.imageSmoothingEnabled = false;
+    context.fillStyle = '#ffffff';
+    context.fillRect(0, 0, size, size);
+    const gridSize = modules + QR_QUIET_ZONE * 2;
+    const unit = size / gridSize;
+    context.fillStyle = '#000000';
+    for (let row = 0; row < modules; row += 1) {
+      for (let column = 0; column < modules; column += 1) {
+        if (!qr.isDark(row, column)) continue;
+        const x1 = Math.round((column + QR_QUIET_ZONE) * unit);
+        const y1 = Math.round((row + QR_QUIET_ZONE) * unit);
+        const x2 = Math.round((column + QR_QUIET_ZONE + 1) * unit);
+        const y2 = Math.round((row + QR_QUIET_ZONE + 1) * unit);
+        context.fillRect(x1, y1, x2 - x1, y2 - y1);
+      }
     }
+    return modules;
+  }
+
+  function drawSenderPair() {
+    if (!transferPackets.length || !metaQrPayload) return;
     try {
-      const modules = makeQrCanvas(payload, targetCanvas);
-      $('send-frame-label').textContent = `Frame ${senderFrameIndex + 1} of ${transferFrames.length} · ${modules} × ${modules} modules`;
-      $('send-loop-label').textContent = `Loop ${senderLoop + 1}`;
-      $('send-progress-bar').style.width = `${((senderFrameIndex + 1) / transferFrames.length) * 100}%`;
+      const top = $('sender-qr-top');
+      const bottom = $('sender-qr-bottom');
+      const packetCount = transferPackets.length;
+      const half = packetCount / 2;
+      const loopStartNeedsMetadata = senderDataPair === 0 && metadataShownForLoop !== senderLoop;
+      const periodicMetadataDue = senderDisplayFrame > 0 && senderDisplayFrame % META_EVERY_DATA_PAIRS === 0;
+      const isMetadataFrame = loopStartNeedsMetadata || periodicMetadataDue;
+      let modules;
+      if (isMetadataFrame) {
+        modules = makeQrCanvas(metaQrPayload, top);
+        makeQrCanvas(metaQrPayload, bottom);
+        if (loopStartNeedsMetadata) metadataShownForLoop = senderLoop;
+      } else {
+        const pairIndex = senderDataPair;
+        modules = makeQrCanvas(transferPackets[pairIndex], top);
+        const lowerIndex = (pairIndex + half) % packetCount;
+        makeQrCanvas(transferPackets[lowerIndex], bottom);
+        senderDataPair += 1;
+        if (senderDataPair >= packetCount) {
+          senderDataPair = 0;
+          senderLoop += 1;
+        }
+      }
+      $('sender-frame-label').textContent = `${modules} × ${modules} modules · ${transferMeta.fps} FPS`;
+      $('sender-loop-label').textContent = `Loop ${senderLoop + 1}`;
+      $('sender-progress-bar').style.width = `${Math.round((senderDataPair / packetCount) * 100)}%`;
     } catch (error) {
+      console.error(error);
       stopSender();
-      setStatus('prepare-status', `QR frame is too large for this browser: ${error.message}`, 'error');
+      $('sender-screen').classList.add('hidden');
+      $('app-shell').classList.remove('hidden');
+      setStatus('prepare-status', `Could not render QR stream: ${error.message}`, 'error');
     }
   }
 
   function startSender() {
-    clearInterval(senderTimer);
-    if (!transferFrames.length || senderPaused) return;
-    senderTimer = setInterval(() => {
-      senderFrameIndex += 1;
-      if (senderFrameIndex >= transferFrames.length) {
-        senderFrameIndex = 0;
-        senderLoop += 1;
-      }
-      drawCurrentSenderFrame();
-    }, FRAME_MS);
+    clearTimeout(senderTimer);
+    if (!transferPackets.length || senderPaused) return;
+    const frameMs = 1000 / transferMeta.fps;
+    const tick = () => {
+      if (senderPaused || $('sender-screen').classList.contains('hidden')) return;
+      senderDisplayFrame += 1;
+      drawSenderPair();
+      senderTimer = setTimeout(tick, frameMs);
+    };
+    senderTimer = setTimeout(tick, frameMs);
   }
 
   function stopSender() {
-    if (senderTimer) clearInterval(senderTimer);
+    clearTimeout(senderTimer);
     senderTimer = null;
+    clearTimeout(senderControlsTimer);
+    $('sender-screen').classList.add('hidden');
+    senderPaused = false;
+    transferPackets = [];
+    transferMeta = null;
+    metaQrPayload = null;
     releaseScreenWakeLock();
   }
 
-  function toggleSender() {
+  function showSenderControls() {
+    $('sender-controls').classList.remove('hidden');
+    $('sender-tap-hint').classList.add('hidden');
+    clearTimeout(senderControlsTimer);
+    senderControlsTimer = setTimeout(() => {
+      $('sender-controls').classList.add('hidden');
+      $('sender-tap-hint').classList.add('hidden');
+    }, 1800);
+  }
+
+  $('sender-screen').addEventListener('click', (event) => {
+    if (event.target.closest('.screen-controls-card')) return;
+    if ($('sender-controls').classList.contains('hidden')) showSenderControls();
+    else {
+      $('sender-controls').classList.add('hidden');
+      $('sender-tap-hint').classList.add('hidden');
+      clearTimeout(senderControlsTimer);
+    }
+  });
+  $('sender-stop').addEventListener('click', async (event) => {
+    event.stopPropagation();
+    stopSender();
+    $('app-shell').classList.remove('hidden');
+    showView('send');
+    await exitDocumentFullscreen();
+  });
+  $('sender-pause').addEventListener('click', (event) => {
+    event.stopPropagation();
     senderPaused = !senderPaused;
-    $('pause-send').textContent = senderPaused ? 'Resume' : 'Pause';
-    if (senderPaused) stopSender();
-    else { startSender(); requestScreenWakeLock(); }
-  }
+    $('sender-pause').textContent = senderPaused ? 'Resume' : 'Pause';
+    if (senderPaused) clearTimeout(senderTimer);
+    else startSender();
+    showSenderControls();
+  });
 
-  async function exportVideo() {
-    if (!transferFrames.length) return;
-    if (!HTMLCanvasElement.prototype.captureStream || !window.MediaRecorder) {
-      setStatus('prepare-status', 'Video export is not supported in this browser. Keep the QR stream open on this screen instead.', 'error');
-      return;
-    }
-    const mimeType = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm', 'video/mp4']
-      .find((type) => MediaRecorder.isTypeSupported?.(type));
-    if (!mimeType) {
-      setStatus('prepare-status', 'This browser cannot export a supported video format. Use the live QR screen instead.', 'error');
-      return;
-    }
-    const button = $('export-video');
-    button.disabled = true;
-    button.textContent = 'Recording one loop…';
-    let stream;
-    try {
-      const canvas = document.createElement('canvas');
-      canvas.width = QR_CANVAS_SIZE;
-      canvas.height = QR_CANVAS_SIZE;
-      const context = canvas.getContext('2d');
-      makeQrCanvas(transferFrames[0], canvas);
-      stream = canvas.captureStream(7);
-      const chunks = [];
-      const recorder = new MediaRecorder(stream, { mimeType });
-      const finished = new Promise((resolve, reject) => {
-        recorder.ondataavailable = (event) => { if (event.data?.size) chunks.push(event.data); };
-        recorder.onerror = () => reject(new Error('Video recording failed.'));
-        recorder.onstop = () => resolve(new Blob(chunks, { type: mimeType }));
-      });
-      recorder.start(1000);
-      for (let i = 0; i < transferFrames.length; i += 1) {
-        makeQrCanvas(transferFrames[i], canvas);
-        // Force the current canvas frame to be painted before the next one.
-        context.getImageData(0, 0, 1, 1);
-        await new Promise((resolve) => setTimeout(resolve, FRAME_MS));
-      }
-      recorder.stop();
-      const blob = await finished;
-      const extension = mimeType.includes('mp4') ? 'mp4' : 'webm';
-      const url = URL.createObjectURL(blob);
-      const anchor = document.createElement('a');
-      anchor.href = url;
-      anchor.download = `${safeFilename(transferMeta?.name || 'qr-transfer')}.qr-transfer.${extension}`;
-      anchor.click();
-      setTimeout(() => URL.revokeObjectURL(url), 60_000);
-      setStatus('prepare-status', `Video exported (${formatBytes(blob.size)}). Loop it during playback or select it in Receive.`, 'success');
-    } catch (error) {
-      console.error(error);
-      setStatus('prepare-status', error.message || 'Could not export video.', 'error');
-    } finally {
-      stream?.getTracks().forEach((track) => track.stop());
-      button.disabled = false;
-      button.textContent = 'Export 1 loop';
+  // ---------- Screen / wake lock helpers ----------
+  async function requestDocumentFullscreen() {
+    if (!document.fullscreenElement && document.documentElement.requestFullscreen) {
+      try { await document.documentElement.requestFullscreen(); } catch { /* iOS standalone already uses the full display. */ }
     }
   }
-
-  function safeFilename(name) {
-    return name.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').slice(0, 120) || 'qr-transfer';
+  async function exitDocumentFullscreen() {
+    if (document.fullscreenElement && document.exitFullscreen) {
+      try { await document.exitFullscreen(); } catch { /* Ignore browser restrictions. */ }
+    }
   }
-
   async function requestScreenWakeLock() {
-    try {
-      if ('wakeLock' in navigator && !wakeLock) wakeLock = await navigator.wakeLock.request('screen');
-    } catch (error) { /* Wake lock is an enhancement, not required. */ }
+    try { if ('wakeLock' in navigator && !wakeLock) wakeLock = await navigator.wakeLock.request('screen'); } catch { /* Enhancement only. */ }
   }
   async function releaseScreenWakeLock() {
-    try { await wakeLock?.release(); } catch (error) { /* ignore */ }
+    try { await wakeLock?.release(); } catch { /* Ignore. */ }
     wakeLock = null;
   }
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && transferFrames.length && !senderPaused && $('view-send').classList.contains('active')) requestScreenWakeLock();
+    if (document.visibilityState === 'visible' && !$('sender-screen').classList.contains('hidden') && !senderPaused) requestScreenWakeLock();
   });
+
+  // ---------- Camera receiver ----------
+  $('start-camera').addEventListener('click', startCamera);
+  $('stop-scanner').addEventListener('click', async () => {
+    stopScanner();
+    $('app-shell').classList.remove('hidden');
+    showView('receive');
+    await exitDocumentFullscreen();
+  });
+  $('download-file').addEventListener('click', downloadRecoveredFile);
+  $('retry-decrypt').addEventListener('click', finalizeRecoveredPayload);
+  $('receive-another').addEventListener('click', resetReceiver);
 
   async function startCamera() {
     if (!navigator.mediaDevices?.getUserMedia) {
-      setStatus('receive-status', 'Camera access is unavailable. Open this app over HTTPS or select a saved video.', 'error');
+      setStatus('receive-status', 'Camera access requires HTTPS and a browser that supports getUserMedia.', 'error');
       return;
     }
+    if (!window.jsQR && !('BarcodeDetector' in window)) {
+      setStatus('receive-status', 'The QR decoder is not available. Reload this installed app once while online.', 'error');
+      return;
+    }
+    const fullscreenPromise = requestDocumentFullscreen();
+    stopScanner();
+    resetReceiveSession(false);
     try {
-      stopScanner();
-      resetReceiveSession(false);
       cameraStream = await navigator.mediaDevices.getUserMedia({
         audio: false,
         video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } }
       });
       const video = $('camera-video');
       video.srcObject = cameraStream;
-      video.classList.remove('hidden');
-      $('gif-source').classList.add('hidden');
       await video.play();
-      scanSourceType = 'camera';
-      beginScanning(video);
-      $('scanner-panel').classList.remove('hidden');
-      $('receive-file-progress').classList.remove('hidden');
-      $('scanner-title').textContent = 'Camera scanning';
-      setStatus('receive-status', 'Camera active. Hold the QR stream steady and keep it in view.', 'success');
+      await fullscreenPromise.catch(() => {});
+      try { await screen.orientation?.lock?.('portrait'); } catch { /* Optional. */ }
+      $('receiver-screen').classList.remove('hidden');
+      $('app-shell').classList.add('hidden');
+      scannerActive = true;
+      scanCanvasContext = $('scan-canvas').getContext('2d', { willReadFrequently: true });
+      barcodeDetector = null;
+      if ('BarcodeDetector' in window) {
+        try {
+          const supported = await window.BarcodeDetector.getSupportedFormats?.();
+          if (!supported || supported.includes('qr_code')) barcodeDetector = new window.BarcodeDetector({ formats: ['qr_code'] });
+        } catch { barcodeDetector = null; }
+      }
+      if (!window.jsQR && !barcodeDetector) throw new Error('This browser has no usable QR scanner. Reopen the installed app after its QR libraries have been cached.');
+      lastScanAt = 0;
+      scanIntervalMs = DEFAULT_SCAN_INTERVAL_MS;
+      scanBusy = false;
+      $('receiver-title').textContent = 'Looking for QR Transfer';
+      $('receive-progress-title').textContent = 'Align both QR codes inside the guides';
+      $('receive-progress-value').textContent = 'Waiting';
+      $('receive-progress-bar').style.width = '0%';
+      $('receive-progress-detail').textContent = barcodeDetector
+        ? 'Using the native multi-QR scanner. New packets are kept; duplicates are ignored.'
+        : 'Using the camera decoder. Both QR regions are scanned independently; duplicates are ignored.';
       requestScreenWakeLock();
+      scanLoop();
     } catch (error) {
       stopScanner();
-      setStatus('receive-status', error.message || 'Could not start the camera. Check browser permissions.', 'error');
+      $('app-shell').classList.remove('hidden');
+      setStatus('receive-status', error.message || 'Could not start the camera. Check permissions.', 'error');
+      await exitDocumentFullscreen();
     }
   }
 
-  async function startVideoScan() {
-    const file = $('video-input').files?.[0];
-    if (!file) return;
-    stopScanner();
-    resetReceiveSession(false);
-    $('scanner-panel').classList.remove('hidden');
-    $('receive-file-progress').classList.remove('hidden');
-    const url = URL.createObjectURL(file);
-    scanSourceObjectUrl = url;
-    if (file.type === 'image/gif' || file.name.toLowerCase().endsWith('.gif')) {
-      const image = $('gif-source');
-      image.src = url;
-      image.classList.remove('hidden');
-      $('camera-video').classList.add('hidden');
-      image.onload = () => {
-        scanSourceType = 'gif';
-        beginScanning(image);
-      };
-      $('scanner-title').textContent = 'Scanning animated GIF';
-    } else {
-      const video = $('camera-video');
-      video.srcObject = null;
-      video.src = url;
-      video.loop = true;
-      video.muted = true;
-      video.playsInline = true;
-      video.classList.remove('hidden');
-      $('gif-source').classList.add('hidden');
+  function scanLoop(timestamp = 0) {
+    if (!scannerActive) return;
+    if (timestamp - lastScanAt >= scanIntervalMs && !scanBusy) {
+      lastScanAt = timestamp;
+      scanBusy = true;
+      scanCurrentFrame().catch((error) => console.warn('QR scan frame failed:', error)).finally(() => { scanBusy = false; });
+    }
+    scanRaf = requestAnimationFrame(scanLoop);
+  }
+
+  async function scanCurrentFrame() {
+    const video = $('camera-video');
+    if (!video.videoWidth || !video.videoHeight) return;
+    if (barcodeDetector) {
       try {
-        await video.play();
-        scanSourceType = 'video';
-        beginScanning(video);
-      } catch (error) {
-        setStatus('receive-status', 'Could not play this video in the browser. Try exporting as WebM or GIF.', 'error');
+        const codes = await barcodeDetector.detect(video);
+        const transferCodes = codes.filter((code) => code.rawValue?.startsWith(`${PROTOCOL}|`));
+        for (const code of transferCodes) handleQrText(code.rawValue);
+        if (transferCodes.length >= 2) return;
+      } catch {
+        // Fall through to jsQR when the native detector rejects a frame.
       }
-      $('scanner-title').textContent = 'Scanning looping video';
     }
-    setStatus('receive-status', 'Video selected. The app will loop it and collect recoverable QR frames.', 'success');
-  }
-
-  function beginScanning(source) {
-    scannerActive = true;
-    lastScanAt = 0;
+    if (!window.jsQR) return;
+    const sourceWidth = video.videoWidth;
+    const sourceHeight = video.videoHeight;
+    const scale = Math.min(1, 1500 / Math.max(sourceWidth, sourceHeight));
+    const width = Math.max(1, Math.round(sourceWidth * scale));
+    const height = Math.max(1, Math.round(sourceHeight * scale));
     const canvas = $('scan-canvas');
-    const context = canvas.getContext('2d', { willReadFrequently: true });
-    const tick = (timestamp) => {
-      if (!scannerActive) return;
-      if (timestamp - lastScanAt >= 95) {
-        lastScanAt = timestamp;
-        const width = source.videoWidth || source.naturalWidth || source.width;
-        const height = source.videoHeight || source.naturalHeight || source.height;
-        if (width && height) {
-          const scale = Math.min(1, 1400 / width);
-          canvas.width = Math.max(1, Math.round(width * scale));
-          canvas.height = Math.max(1, Math.round(height * scale));
-          context.drawImage(source, 0, 0, canvas.width, canvas.height);
-          try {
-            const imageData = context.getImageData(0, 0, canvas.width, canvas.height);
-            const result = window.jsQR(imageData.data, imageData.width, imageData.height, { inversionAttempts: 'attemptBoth' });
-            if (result?.data) handleQrPayload(result.data);
-          } catch (error) {
-            // Ignore individual frames that are not readable QR codes.
-          }
-        }
-      }
-      scanRaf = requestAnimationFrame(tick);
-    };
-    scanRaf = requestAnimationFrame(tick);
+    canvas.width = width;
+    canvas.height = height;
+    scanCanvasContext.drawImage(video, 0, 0, width, height);
+
+    // The sender uses two fixed, vertically stacked QR regions. Decode each
+    // half independently instead of scanning the whole camera image twice.
+    // This halves the pixels processed per jsQR call and avoids masking work.
+    const splitY = Math.floor(height / 2);
+    const overlap = Math.max(2, Math.round(height * 0.05));
+    const lowerY = Math.max(0, splitY - overlap);
+    const upperHeight = Math.min(height, splitY + overlap);
+    const upperImage = scanCanvasContext.getImageData(0, 0, width, upperHeight);
+    const lowerImage = scanCanvasContext.getImageData(0, lowerY, width, height - lowerY);
+    const upperCode = window.jsQR(upperImage.data, upperImage.width, upperImage.height, { inversionAttempts: 'dontInvert' });
+    const lowerCode = window.jsQR(lowerImage.data, lowerImage.width, lowerImage.height, { inversionAttempts: 'dontInvert' });
+    if (upperCode?.data) handleQrText(upperCode.data);
+    if (lowerCode?.data && lowerCode.data !== upperCode?.data) handleQrText(lowerCode.data);
   }
 
   function stopScanner() {
@@ -672,180 +820,216 @@
     cameraStream?.getTracks().forEach((track) => track.stop());
     cameraStream = null;
     const video = $('camera-video');
-    if (video) {
-      video.pause();
-      video.srcObject = null;
-      if (scanSourceType === 'video') video.removeAttribute('src');
-    }
-    const image = $('gif-source');
-    if (image) image.removeAttribute('src');
-    if (scanSourceObjectUrl) URL.revokeObjectURL(scanSourceObjectUrl);
-    scanSourceObjectUrl = null;
-    scanSourceType = null;
+    if (video) { video.pause(); video.srcObject = null; }
+    $('receiver-screen').classList.add('hidden');
+    decodeWorker?.terminate();
+    decodeWorker = null;
+    decodeInFlight = false;
+    barcodeDetector = null;
     releaseScreenWakeLock();
   }
 
-  function resetReceiveSession(clearUi = true) {
-    receiveMeta = null;
-    receiveGroups = new Map();
-    recoveredPayload = null;
-    recoveredBlob = null;
-    finalizing = false;
-    if (currentDownloadUrl) URL.revokeObjectURL(currentDownloadUrl);
-    currentDownloadUrl = null;
-    $('complete-panel').classList.add('hidden');
-    $('receive-file-progress').classList.add('hidden');
-    $('retry-decrypt').classList.add('hidden');
-    if (clearUi) {
-      $('scanner-panel').classList.add('hidden');
-      setStatus('receive-status', 'Waiting for a QR stream.');
-    }
+  // ---------- Packet parsing and transfer collection ----------
+  function parseQrPacket(text) {
+    const parts = text.split('|');
+    if (parts.length !== 7 || parts[0] !== PROTOCOL) return null;
+    const [, id, kind, packetIdHex, kHex, blockText, checksum] = parts;
+    if (!/^[a-f0-9]{16}$/.test(id) || !/^[MD]$/.test(kind) || !/^[a-f0-9]{8}$/.test(packetIdHex) ||
+        !/^[a-f0-9]{8}$/.test(kHex) || !/^[a-f0-9]{8}$/.test(checksum)) return null;
+    const k = Number.parseInt(kHex, 16);
+    if (!Number.isSafeInteger(k) || k < 1 || k > 100000) return null;
+    let block;
+    try { block = base64UrlToBytes(blockText); } catch { return null; }
+    if (block.length !== BLOCK_SIZE || crc32(block) !== Number.parseInt(checksum, 16)) return null;
+    return { id, kind, packetId: Number.parseInt(packetIdHex, 16), k, block };
   }
 
-  function resetReceiver() {
-    stopScanner();
-    resetReceiveSession(true);
-    $('video-input').value = '';
-  }
-
-  function handleQrPayload(text) {
-    if (text.startsWith('H1|')) {
-      handleHeader(text);
+  function handleQrText(text) {
+    if (!text || !text.startsWith(`${PROTOCOL}|`)) return;
+    const packet = parseQrPacket(text);
+    if (!packet) return;
+    if (packet.kind === 'M') {
+      handleMetadataPacket(packet);
       return;
     }
-    if (!text.startsWith('D1|') || !receiveMeta) return;
-    const parts = text.split('|');
-    if (parts.length < 5 || parts[1] !== receiveMeta.id) return;
-    const group = Number(parts[2]);
-    const index = Number(parts[3]);
-    if (!Number.isInteger(group) || group < 0 || group >= receiveMeta.groups || !Number.isInteger(index) || index < 0 || index >= receiveMeta.n) return;
-    if (receiveGroups.get(group)?.decoded) return;
-    let block;
-    try { block = base64UrlToBytes(parts[4]); } catch (error) { return; }
-    if (block.length !== receiveMeta.chunkSize) return;
-    if (!receiveGroups.has(group)) receiveGroups.set(group, { packets: new Map(), decoded: false, source: null });
-    const groupState = receiveGroups.get(group);
-    if (!groupState.packets.has(index)) groupState.packets.set(index, block);
-    if (groupState.packets.size >= receiveMeta.k && !groupState.decoded) {
-      try {
-        groupState.source = decodeReedSolomon(groupState.packets, receiveMeta.chunkSize);
-        groupState.decoded = true;
-      } catch (error) {
-        // A later loop may provide a better set of frames; keep collecting.
-      }
-    }
-    updateReceiveProgress();
-    maybeFinalizeTransfer();
+    handleDataPacket(packet);
   }
 
-  function handleHeader(text) {
-    const parts = text.split('|');
-    if (parts.length !== 3) return;
+  function handleMetadataPacket(packet) {
+    if (receiveMeta && receiveMeta.id !== packet.id) return;
+    if (pendingTransferId && pendingTransferId !== packet.id) return;
     try {
-      const meta = JSON.parse(new TextDecoder().decode(base64UrlToBytes(parts[2])));
-      const expectedGroups = Number.isSafeInteger(meta.payloadSize)
-        ? Math.max(1, Math.ceil(meta.payloadSize / (DATA_SYMBOLS * CHUNK_SIZE)))
-        : -1;
-      if (meta.v !== APP_VERSION || meta.id !== parts[1] || !Number.isSafeInteger(meta.groups) || meta.groups < 1 ||
-          meta.groups !== expectedGroups || meta.k !== DATA_SYMBOLS || meta.n !== TOTAL_SYMBOLS || meta.chunkSize !== CHUNK_SIZE ||
-          !Number.isSafeInteger(meta.payloadSize) || meta.payloadSize < 0 ||
-          !Number.isSafeInteger(meta.size) || meta.size < 0 ||
-          typeof meta.name !== 'string' || typeof meta.type !== 'string' ||
-          typeof meta.encrypted !== 'boolean' || typeof meta.compressed !== 'boolean' ||
-          !/^[a-f0-9]{64}$/.test(meta.sha256 || '')) return;
-      if (meta.encrypted && (meta.iterations !== PBKDF2_ITERATIONS ||
-          base64UrlToBytes(meta.salt || '').length !== 16 || base64UrlToBytes(meta.iv || '').length !== 12)) return;
-      if (receiveMeta?.id === meta.id) return;
-      if (receiveMeta && receiveMeta.id !== meta.id) return; // Do not mix separate transfers in one receive session.
+      const jsonText = new TextDecoder().decode(packet.block).replace(/\0+$/g, '');
+      const meta = JSON.parse(jsonText);
+      if (!validateMetadata(meta, packet)) return;
       receiveMeta = meta;
-      $('receive-file-progress').classList.remove('hidden');
-      $('receive-progress-title').textContent = meta.name || 'Receiving file';
-      $('receive-progress-detail').textContent = `${formatBytes(meta.size)} · ${meta.encrypted ? 'Password protected' : 'Unencrypted'} · Recovering 8 of 10 frames per group`;
-      setStatus('receive-status', `Transfer detected: ${meta.name || 'file'}. Collecting QR frames…`, 'success');
+      // Sample roughly twice per sender frame. This provides a retry window
+      // without requiring the two device clocks to be synchronized.
+      scanIntervalMs = Math.max(35, Math.round(1000 / (meta.fps * 2)));
+      pendingTransferId = meta.id;
+      pendingK = meta.k;
+      $('receiver-title').textContent = meta.name || 'Receiving file';
+      $('receive-progress-title').textContent = `${meta.name} · ${formatBytes(meta.size)}`;
+      $('receive-progress-detail').textContent = `${meta.encrypted ? 'Password protected' : 'Unencrypted'} · ${meta.profile} profile · collecting unique fountain packets`;
+      setStatus('receive-status', `Transfer detected: ${meta.name}. Collecting both QR streams…`, 'success');
       updateReceiveProgress();
-    } catch (error) {
-      // Ignore malformed headers.
+      maybeStartDecode();
+    } catch {
+      // Metadata may be partially occluded; the sender repeats it periodically.
     }
+  }
+
+  function validateMetadata(meta, packet) {
+    if (!meta || meta.v !== PROTOCOL_VERSION || meta.id !== packet.id || meta.k !== packet.k ||
+        meta.blockSize !== BLOCK_SIZE || !Number.isSafeInteger(meta.k) || meta.k < 1 || meta.k > 100000 ||
+        !Number.isSafeInteger(meta.payloadSize) || meta.payloadSize < 0 || meta.payloadSize > meta.k * BLOCK_SIZE ||
+        meta.k !== Math.max(1, Math.ceil(meta.payloadSize / BLOCK_SIZE)) || !Number.isSafeInteger(meta.size) || meta.size < 0 ||
+        typeof meta.name !== 'string' || typeof meta.type !== 'string' || typeof meta.encrypted !== 'boolean' ||
+        typeof meta.compressed !== 'boolean' || typeof meta.lossy !== 'boolean' ||
+        !/^[a-f0-9]{64}$/.test(meta.sha256 || '') || !Number.isSafeInteger(meta.codedPacketCount) ||
+        meta.codedPacketCount < meta.k || !Number.isSafeInteger(meta.packetCount) ||
+        meta.packetCount !== meta.codedPacketCount || meta.packetCount % 2 !== 0 ||
+        !['reliable', 'balanced', 'fast'].includes(meta.profile) || ![4, 6, 8].includes(meta.fps) ||
+        meta.fps !== PROFILE[meta.profile].fps) return false;
+    let expectedRepairCount = meta.k >= 4 ? Math.max(4, Math.ceil(meta.k * PROFILE[meta.profile].overhead)) : 0;
+    if ((meta.k + expectedRepairCount) % 2 !== 0) expectedRepairCount += 1;
+    if (meta.codedPacketCount !== meta.k + expectedRepairCount) return false;
+    if (meta.encrypted) {
+      try {
+        if (meta.iterations !== PBKDF2_ITERATIONS || base64UrlToBytes(meta.salt || '').length !== 16 || base64UrlToBytes(meta.iv || '').length !== 12) return false;
+      } catch { return false; }
+    }
+    if (pendingK !== null && pendingK !== meta.k) return false;
+    return true;
+  }
+
+  function handleDataPacket(packet) {
+    if (receiveMeta && (receiveMeta.id !== packet.id || receiveMeta.k !== packet.k)) return;
+    if (pendingTransferId && (pendingTransferId !== packet.id || pendingK !== packet.k)) return;
+    pendingTransferId = packet.id;
+    pendingK = packet.k;
+    if (packet.packetId >= packet.k * 3 + 2) return;
+    if (receiveMeta && packet.packetId >= receiveMeta.codedPacketCount) return;
+    if (!pendingPackets.has(packet.packetId)) pendingPackets.set(packet.packetId, packet.block);
+    if (!receiveMeta) {
+      $('receiver-title').textContent = 'QR stream detected';
+      $('receive-progress-title').textContent = 'Waiting for transfer details';
+      $('receive-progress-value').textContent = `${pendingPackets.size} packets`;
+      $('receive-progress-detail').textContent = 'The sender repeats its small transfer header periodically.';
+      return;
+    }
+    receivePackets = pendingPackets;
+    updateReceiveProgress();
+    maybeStartDecode();
   }
 
   function updateReceiveProgress() {
     if (!receiveMeta) return;
-    let completed = 0;
-    let uniquePackets = 0;
-    for (const group of receiveGroups.values()) {
-      if (group.decoded) completed += 1;
-      uniquePackets += group.packets.size;
-    }
-    const percent = Math.floor((completed / receiveMeta.groups) * 100);
-    $('receive-progress-value').textContent = `${percent}%`;
+    const count = receivePackets.size;
+    const total = receiveMeta.codedPacketCount;
+    const percent = Math.min(99, Math.floor((count / total) * 100));
+    $('receive-progress-value').textContent = `${count.toLocaleString()} / ${total.toLocaleString()}`;
     $('receive-progress-bar').style.width = `${percent}%`;
-    $('receive-progress-detail').textContent = `${completed} / ${receiveMeta.groups} recovery groups complete · ${uniquePackets} unique frames collected`;
+    $('receive-progress-detail').textContent = `${count.toLocaleString()} unique packets collected · ${receiveMeta.k.toLocaleString()} source blocks · duplicates ignored`;
   }
 
-  async function maybeFinalizeTransfer() {
-    if (!receiveMeta || finalizing) return;
-    for (let group = 0; group < receiveMeta.groups; group += 1) {
-      if (!receiveGroups.get(group)?.decoded) return;
+  // ---------- Fountain decoding in a Web Worker ----------
+  function maybeStartDecode() {
+    if (!receiveMeta || decodeInFlight || recoveredPayload || !scannerActive) return;
+    const count = receivePackets.size;
+    if (count < receiveMeta.k || count < nextDecodeThreshold) return;
+    if (count >= receiveMeta.codedPacketCount && nextDecodeThreshold > count) return;
+    if (!('Worker' in window)) {
+      setStatus('receive-status', 'This browser does not support background decoding. Update the browser and retry.', 'error');
+      return;
     }
-    finalizing = true;
+    decodeInFlight = true;
+    $('receive-progress-title').textContent = 'Decoding fountain packets…';
     try {
-      const combined = new Uint8Array(receiveMeta.groups * receiveMeta.k * receiveMeta.chunkSize);
-      for (let group = 0; group < receiveMeta.groups; group += 1) {
-        const blocks = receiveGroups.get(group).source;
-        for (let index = 0; index < receiveMeta.k; index += 1) {
-          combined.set(blocks[index], (group * receiveMeta.k + index) * receiveMeta.chunkSize);
+      decodeWorker?.terminate();
+      decodeWorker = new Worker('./decoder-worker.js');
+      decodeWorker.onmessage = (event) => {
+        decodeInFlight = false;
+        const result = event.data || {};
+        if (result.ok && result.buffer) {
+          const allBlocks = new Uint8Array(result.buffer);
+          recoveredPayload = allBlocks.slice(0, receiveMeta.payloadSize);
+          stopScanner();
+          finalizeRecoveredPayload();
+          return;
         }
-      }
-      recoveredPayload = combined.slice(0, receiveMeta.payloadSize);
-      stopScanner();
-      $('scanner-panel').classList.add('hidden');
-      await finalizeRecoveredPayload();
+        const nextStep = Math.max(8, Math.ceil(receiveMeta.k * 0.025));
+        nextDecodeThreshold = Math.min(receiveMeta.codedPacketCount, receivePackets.size + nextStep);
+        $('receive-progress-title').textContent = 'Collecting more packets';
+        if (result.error) console.warn('Fountain decoder:', result.error);
+        if (receivePackets.size >= receiveMeta.codedPacketCount) {
+          setStatus('receive-status', 'All packets were collected but the fountain decoder could not solve the stream. Please restart the transfer and check camera focus.', 'error');
+        }
+      };
+      decodeWorker.onerror = (event) => {
+        decodeInFlight = false;
+        console.error(event.message);
+        setStatus('receive-status', 'Background decoding failed. Please restart the receiver.', 'error');
+      };
+      const packetEntries = [...receivePackets.entries()];
+      decodeWorker.postMessage({
+        k: receiveMeta.k,
+        blockSize: BLOCK_SIZE,
+        transferId: receiveMeta.id,
+        packetEntries
+      });
+      nextDecodeThreshold = count + Math.max(8, Math.ceil(receiveMeta.k * 0.025));
     } catch (error) {
-      console.error(error);
-      finalizing = false;
-      setStatus('receive-status', error.message || 'Could not reconstruct the file.', 'error');
+      decodeInFlight = false;
+      setStatus('receive-status', error.message || 'Could not start the fountain decoder.', 'error');
     }
   }
 
   async function finalizeRecoveredPayload() {
-    if (!receiveMeta || !recoveredPayload) return;
-    $('retry-decrypt').disabled = true;
+    if (!receiveMeta || !recoveredPayload || finalizing) return;
+    finalizing = true;
+    $('app-shell').classList.remove('hidden');
+    $('receiver-screen').classList.add('hidden');
     $('retry-decrypt').classList.add('hidden');
-    setStatus('receive-status', 'Verifying and rebuilding file…');
+    setStatus('receive-status', 'Verifying, decrypting and rebuilding the file…');
     try {
       let payload = recoveredPayload;
       if (receiveMeta.encrypted) {
-        const password = $('receive-password').value; // Empty is valid input; AES-GCM will reject it if wrong.
+        const password = $('receive-password').value;
         const key = await deriveAesKey(password, base64UrlToBytes(receiveMeta.salt), receiveMeta.iterations);
         payload = new Uint8Array(await crypto.subtle.decrypt(
           { name: 'AES-GCM', iv: base64UrlToBytes(receiveMeta.iv), additionalData: metadataAad(receiveMeta), tagLength: 128 },
-          key,
-          payload
+          key, payload
         ));
       }
       if (receiveMeta.compressed) payload = await streamTransform(payload, 'gzip', 'decompress');
-      if (payload.length !== receiveMeta.size) throw new Error('The recovered file size does not match the original.');
+      if (payload.length !== receiveMeta.size) throw new Error('The recovered file size does not match the transfer metadata.');
       const digest = await sha256Hex(payload);
-      if (digest !== receiveMeta.sha256) throw new Error('Integrity check failed. The password may be wrong or the data may be damaged.');
+      if (digest !== receiveMeta.sha256) throw new Error('Integrity verification failed. The password may be wrong or the data may be damaged.');
       recoveredBlob = new Blob([payload], { type: receiveMeta.type || 'application/octet-stream' });
-      $('complete-detail').textContent = `${receiveMeta.name} · ${formatBytes(payload.length)} · SHA-256 verified${receiveMeta.encrypted ? ' · Decrypted' : ''}`;
+      $('complete-title').textContent = 'File recovered';
+      $('complete-detail').textContent = `${receiveMeta.name} · ${formatBytes(payload.length)} · SHA-256 verified${receiveMeta.encrypted ? ' · Decrypted' : ''}${receiveMeta.lossy ? ` · WebP quality ${receiveMeta.lossyQuality}%` : ''}`;
+      $('app-shell').classList.remove('hidden');
       $('complete-panel').classList.remove('hidden');
       $('download-file').disabled = false;
       $('retry-decrypt').classList.add('hidden');
-      $('scanner-panel').classList.add('hidden');
-      setStatus('receive-status', 'Transfer complete. The file passed its integrity check.', 'success');
-      finalizing = true;
+      $('app-shell').classList.remove('hidden');
+      $('receiver-screen').classList.add('hidden');
+      setStatus('receive-status', 'Transfer complete. The recovered file passed its integrity check.', 'success');
+      await exitDocumentFullscreen();
     } catch (error) {
       console.error(error);
-      $('complete-panel').classList.remove('hidden');
-      $('complete-detail').textContent = error.name === 'OperationError'
-        ? 'Decryption failed. Check the password and try again.'
-        : (error.message || 'Could not verify the recovered file.');
-      $('download-file').disabled = true;
-      $('retry-decrypt').classList.remove('hidden');
-      $('retry-decrypt').disabled = false;
-      setStatus('receive-status', 'The file is reconstructed but not verified yet. Check the password.', 'error');
-      finalizing = true;
+      if (receiveMeta.encrypted) {
+        $('complete-title').textContent = 'Password required';
+        $('complete-detail').textContent = `${receiveMeta.name} · ${formatBytes(receiveMeta.size)} · Enter the correct password to decrypt this transfer.`;
+        $('retry-decrypt').classList.remove('hidden');
+        $('complete-panel').classList.remove('hidden');
+        setStatus('receive-status', 'Could not decrypt the transfer. Check the password and try again.', 'error');
+      } else {
+        setStatus('receive-status', error.message || 'Could not rebuild the file.', 'error');
+      }
+    } finally {
+      finalizing = false;
     }
   }
 
@@ -855,27 +1039,45 @@
     currentDownloadUrl = URL.createObjectURL(recoveredBlob);
     const anchor = document.createElement('a');
     anchor.href = currentDownloadUrl;
-    anchor.download = safeFilename(receiveMeta.name || 'received-file');
+    anchor.download = receiveMeta.name || 'qr-transfer-file';
+    document.body.appendChild(anchor);
     anchor.click();
+    anchor.remove();
   }
 
-  // Restore controls after a failed decryption so the password can be corrected without rescanning.
-  $('receive-password').addEventListener('input', () => {
-    if (recoveredPayload && receiveMeta?.encrypted) $('retry-decrypt').classList.remove('hidden');
-  });
-  $('retry-decrypt').addEventListener('click', () => {
-    $('download-file').disabled = false;
-    finalizeRecoveredPayload();
-  });
-
-  // Cache the app shell and QR libraries locally. This is what lets the installed PWA
-  // launch offline; it does not mean file transfers use a network or cloud service.
-  if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
-    navigator.serviceWorker.register('./sw.js').then((registration) => registration.update().catch(() => {}))
-      .catch((error) => console.warn('Service worker registration failed:', error));
+  function resetReceiveSession(clearUi = true) {
+    decodeWorker?.terminate();
+    decodeWorker = null;
+    decodeInFlight = false;
+    pendingTransferId = null;
+    pendingK = null;
+    pendingPackets = new Map();
+    receiveMeta = null;
+    receivePackets = pendingPackets;
+    nextDecodeThreshold = 0;
+    recoveredPayload = null;
+    recoveredBlob = null;
+    finalizing = false;
+    if (currentDownloadUrl) URL.revokeObjectURL(currentDownloadUrl);
+    currentDownloadUrl = null;
+    $('complete-panel').classList.add('hidden');
+    $('complete-title').textContent = 'File recovered';
+    $('retry-decrypt').classList.add('hidden');
+    if (clearUi) setStatus('receive-status', 'Waiting for a sender.');
   }
 
-  if (!window.isSecureContext) {
-    setStatus('receive-status', 'Camera access requires a secure context: use HTTPS or localhost.', 'error');
+  function resetReceiver() {
+    stopScanner();
+    resetReceiveSession(true);
+    $('app-shell').classList.remove('hidden');
+    showView('receive');
+    exitDocumentFullscreen();
+  }
+
+  // ---------- Offline app shell ----------
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('./sw.js').catch((error) => console.warn('Service Worker registration failed:', error));
+    });
   }
 })();
